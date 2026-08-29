@@ -1,0 +1,10 @@
+{
+  "name": "api-consulta-lab",
+  "version": "1.0.0",
+  "scripts": {
+    "start": "node api/consulta.js"
+  },
+  "dependencies": {
+    "@google-cloud/bigquery": "^7.0.0"
+  }
+}
