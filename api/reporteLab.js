@@ -8,7 +8,6 @@ const projectId = process.env.GCP_PROJECT_ID || 'light-height-446600-i4'
 
 function crearClienteBigQuery() {
   try {
-    // Recomendado para despliegues: el JSON completo en una variable secreta.
     if (process.env.GCP_CREDENTIALS) {
       const credentials = JSON.parse(process.env.GCP_CREDENTIALS)
       if (credentials.private_key) credentials.private_key = credentials.private_key.replace(/\\n/g, '\n')
@@ -25,12 +24,10 @@ function crearClienteBigQuery() {
       })
     }
 
-    // Google Cloud y GOOGLE_APPLICATION_CREDENTIALS usan ADC automáticamente.
     if (process.env.GOOGLE_APPLICATION_CREDENTIALS || process.env.GOOGLE_CLOUD_PROJECT) {
       return new BigQuery({ projectId })
     }
 
-    // Respaldo exclusivo para desarrollo; nunca debe estar dentro de static/.
     const localCredentialsPath = path.resolve(process.cwd(), 'configGoogle', 'credentialsPath.json')
     if (fs.existsSync(localCredentialsPath)) {
       return new BigQuery({ projectId, keyFilename: localCredentialsPath })
@@ -100,6 +97,8 @@ async function consultar(query, params) {
     throw error
   }
 }
+
+// --- CONSULTAS Y LECTURAS ---
 
 export async function buscarOpciones(field, filters = {}, search = '', limit = 30) {
   if (!FIELDS[field]) throw new Error('Filtro no válido')
@@ -179,45 +178,154 @@ export async function obtenerRegistros(filters = {}, limit = 200) {
   return await consultar(query, where.params)
 }
 
+// --- ESCRITURA Y MODIFICACIÓN ---
+
+export async function crearRegistro(datos) {
+  const query = `
+    INSERT INTO ${TABLE} (
+      ${FIELDS.fecha_ingreso},
+      ${FIELDS.generador},
+      ${FIELDS.producto_cliente},
+      ${FIELDS.transportista},
+      ${FIELDS.tratamiento},
+      ${FIELDS.ubicacion},
+      ${FIELDS.pedido_venta},
+      ${FIELDS.tipo},
+      ${FIELDS.fecha_muestra}
+    ) VALUES (
+      @fecha_ingreso,
+      @generador,
+      @producto_cliente,
+      @transportista,
+      @tratamiento,
+      @ubicacion,
+      @pedido_venta,
+      @tipo,
+      @fecha_muestra
+    )
+  `
+  const params = {
+    fecha_ingreso: datos.fecha_ingreso || null,
+    generador: datos.generador || '',
+    producto_cliente: datos.producto_cliente || '',
+    transportista: datos.transportista || '',
+    tratamiento: datos.tratamiento || '',
+    ubicacion: datos.ubicacion || '',
+    pedido_venta: datos.pedido_venta || '',
+    tipo: datos.tipo || '',
+    fecha_muestra: datos.fecha_muestra || null
+  }
+
+  await bigquery.query({ query, params })
+  cache.clear() // Limpiar caché tras mutación
+  return { message: 'Registro creado exitosamente' }
+}
+
+export async function actualizarRegistro(pedido_venta, datos) {
+  if (!pedido_venta) throw new Error('Se requiere el "Pedido de Venta" para actualizar.')
+
+  const query = `
+    UPDATE ${TABLE}
+    SET
+      ${FIELDS.generador} = @generador,
+      ${FIELDS.producto_cliente} = @producto_cliente,
+      ${FIELDS.transportista} = @transportista,
+      ${FIELDS.tratamiento} = @tratamiento,
+      ${FIELDS.ubicacion} = @ubicacion,
+      ${FIELDS.tipo} = @tipo
+    WHERE ${FIELDS.pedido_venta} = @pedido_venta
+  `
+  const params = {
+    pedido_venta,
+    generador: datos.generador || '',
+    producto_cliente: datos.producto_cliente || '',
+    transportista: datos.transportista || '',
+    tratamiento: datos.tratamiento || '',
+    ubicacion: datos.ubicacion || '',
+    tipo: datos.tipo || ''
+  }
+
+  await bigquery.query({ query, params })
+  cache.clear() // Limpiar caché tras mutación
+  return { message: 'Registro actualizado exitosamente' }
+}
+
+export async function eliminarRegistro(pedido_venta) {
+  if (!pedido_venta) throw new Error('Se requiere el "Pedido de Venta" para eliminar.')
+
+  const query = `
+    DELETE FROM ${TABLE}
+    WHERE ${FIELDS.pedido_venta} = @pedido_venta
+  `
+  const params = { pedido_venta }
+
+  await bigquery.query({ query, params })
+  cache.clear() // Limpiar caché tras mutación
+  return { message: 'Registro eliminado exitosamente' }
+}
+
+// --- HANDLER PRINCIPAL ---
+
 export default async function (req, res) {
-  // Configurar Encabezados CORS
+  // Configuración de cabeceras CORS
   res.setHeader('Access-Control-Allow-Origin', '*')
-  res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS')
+  res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, DELETE, OPTIONS')
   res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization')
   res.setHeader('Content-Type', 'application/json; charset=utf-8')
 
-  // Responder de inmediato a las peticiones de verificación previa del navegador (Preflight OPTIONS)
   if (req.method === 'OPTIONS') {
     res.statusCode = 200
     return res.end()
   }
 
-  if (req.method !== 'GET') {
-    res.statusCode = 405
-    return res.end(JSON.stringify({ success: false, error: 'Método no permitido' }))
-  }
-
   try {
     const url = new URL(req.url, 'http://localhost')
     const query = Object.fromEntries(url.searchParams.entries())
-    const filters = filtrosDesdeQuery(query)
+
+    // Lectura del cuerpo para peticiones POST, PUT y DELETE
+    let body = {}
+    if (['POST', 'PUT', 'DELETE'].includes(req.method)) {
+      const buffers = []
+      for await (const chunk of req) {
+        buffers.push(chunk)
+      }
+      const dataString = Buffer.concat(buffers).toString()
+      if (dataString) {
+        body = JSON.parse(dataString)
+      }
+    }
+
     let data
 
-    if (query.action === 'opciones') {
-      data = await buscarOpciones(query.field, filters, query.search || '', query.limit)
-    } else if (query.action === 'registros') {
-      data = await obtenerRegistros(filters, query.limit)
-    } else if (!query.action || query.action === 'estadisticas') {
-      data = await obtenerEstadisticas(filters)
+    if (req.method === 'GET') {
+      const filters = filtrosDesdeQuery(query)
+      if (query.action === 'opciones') {
+        data = await buscarOpciones(query.field, filters, query.search || '', query.limit)
+      } else if (query.action === 'registros') {
+        data = await obtenerRegistros(filters, query.limit)
+      } else if (!query.action || query.action === 'estadisticas') {
+        data = await obtenerEstadisticas(filters)
+      } else {
+        res.statusCode = 400
+        return res.end(JSON.stringify({ success: false, error: 'Acción no válida' }))
+      }
+    } else if (req.method === 'POST') {
+      data = await crearRegistro(body)
+    } else if (req.method === 'PUT') {
+      const id = query.pedido_venta || body.pedido_venta
+      data = await actualizarRegistro(id, body)
+    } else if (req.method === 'DELETE') {
+      const id = query.pedido_venta || body.pedido_venta
+      data = await eliminarRegistro(id)
     } else {
-      res.statusCode = 400
-      return res.end(JSON.stringify({ success: false, error: 'Acción no válida' }))
+      res.statusCode = 405
+      return res.end(JSON.stringify({ success: false, error: 'Método HTTP no permitido' }))
     }
 
     res.statusCode = 200
     return res.end(JSON.stringify({ success: true, data }))
   } catch (error) {
-    console.error('❌ Error al consultar BigQuery:', error)
+    console.error('❌ Error al procesar solicitud en BigQuery:', error)
     res.statusCode = 500
     return res.end(JSON.stringify({ success: false, error: error.message }))
   }

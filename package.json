@@ -1,8 +1,9 @@
 {
   "name": "api-consulta-lab",
   "version": "1.0.0",
+  "type": "module",
   "scripts": {
-    "start": "node api/consulta.js"
+    "start": "node api/reporteLab.js"
   },
   "dependencies": {
     "@google-cloud/bigquery": "^7.0.0"
