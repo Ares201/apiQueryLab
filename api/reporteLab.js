@@ -46,15 +46,45 @@ function crearClienteBigQuery() {
 const bigquery = crearClienteBigQuery()
 
 const FIELDS = {
-  fecha_ingreso: '`Fecha de Ingreso de Cisterna`',
+  fecha_ingreso: '`Fecha`',
+  pedido_venta: '`No_ Pedido de Venta`',
   generador: '`Generador`',
   producto_cliente: '`Nombre Producto Cliente`',
   transportista: '`Transportista`',
-  tratamiento: '`Tratamiento Propuesto-_Nombre Tratamiento_`',
-  ubicacion: '`Ubicación`',
-  pedido_venta: '`Pedido de Venta`',
-  tipo: '`Tipo`',
-  fecha_muestra: '`Fecha de Ingreso de Muestra`'
+  tratamiento: '`Nombre tratamiento`',
+  ubicacion: '`Zona de recepción`',
+  hora_ingreso: '`Hora Ingreso`',
+  hora_salida: '`Hora Salida`',
+  residuo: '`Residuo`',
+  clasificacion_sigersol: '`Clasificación Sigersol`',
+  cliente: '`Cliente`',
+  coordenadas: '`Coordenadas`',
+  tipo_contenedor: '`Tipo Contenedor`'
+}
+
+function limitar(value, fallback, maximum) {
+  const number = Number(value)
+  return Number.isFinite(number) ? Math.min(Math.max(Math.trunc(number) || fallback, 1), maximum) : fallback
+}
+
+function valorSql(field) {
+  if (field === 'fecha_ingreso') return 'CAST(@fecha_ingreso AS DATE)'
+  if (field === 'hora_ingreso' || field === 'hora_salida') return `CAST(@${field} AS TIME)`
+  return `@${field}`
+}
+
+function parametrosEscritura(datos, fields) {
+  return Object.fromEntries(fields.map(field => {
+    const value = datos[field]
+    return [field, value == null || value === '' ? null : String(value)]
+  }))
+}
+
+async function ejecutarEscritura(query, params) {
+  // Explicit types also allow nullable DATE and TIME inputs.
+  const types = Object.fromEntries(Object.keys(params).map(field => [field, 'STRING']))
+  await bigquery.query({ query, params, types })
+  cache.clear()
 }
 
 const cache = new Map()
@@ -76,7 +106,7 @@ function construirWhere(filters, excludedField = null) {
   const clauses = []
   const params = {}
   Object.entries(filters).forEach(([field, value]) => {
-    if (field === excludedField || !FIELDS[field]) return
+    if (field === excludedField || !Object.hasOwn(FIELDS, field)) return
     clauses.push(`${normalizarSql(FIELDS[field])} = ${normalizarSql(`@${field}`)}`)
     params[field] = value
   })
@@ -101,7 +131,7 @@ async function consultar(query, params) {
 // --- CONSULTAS Y LECTURAS ---
 
 export async function buscarOpciones(field, filters = {}, search = '', limit = 30) {
-  if (!FIELDS[field]) throw new Error('Filtro no válido')
+  if (!Object.hasOwn(FIELDS, field)) throw new Error('Filtro no válido')
   const column = FIELDS[field]
   const where = construirWhere(filters, field)
   const clauses = [...where.clauses, `${column} IS NOT NULL`, `TRIM(CAST(${column} AS STRING)) != ''`]
@@ -110,16 +140,16 @@ export async function buscarOpciones(field, filters = {}, search = '', limit = 3
     clauses.push(`${normalizarSql(column)} LIKE CONCAT('%', ${normalizarSql('@search')}, '%')`)
     params.search = search.trim()
   }
-  const safeLimit = Math.min(Math.max(Number(limit) || 30, 1), 50)
+  const safeLimit = limitar(limit, 30, 50)
   const query = `
     SELECT ARRAY_AGG(TRIM(CAST(${column} AS STRING)) ORDER BY TRIM(CAST(${column} AS STRING)) LIMIT 1)[OFFSET(0)] AS valor
     FROM ${TABLE}
     WHERE ${clauses.join(' AND ')}
     GROUP BY ${normalizarSql(column)}
     ORDER BY valor
-    LIMIT ${safeLimit}
+    LIMIT @limit
   `
-  return (await consultar(query, params)).map(row => row.valor).filter(Boolean)
+  return (await consultar(query, { ...params, limit: safeLimit })).map(row => row.valor).filter(Boolean)
 }
 
 export async function obtenerEstadisticas(filters = {}) {
@@ -137,11 +167,11 @@ export async function obtenerEstadisticas(filters = {}) {
   const query = `
     SELECT
       CAST(${fecha} AS STRING) AS fecha_ingreso,
-      ARRAY_AGG(TRIM(CAST(${ubicacion} AS STRING)) ORDER BY TRIM(CAST(${ubicacion} AS STRING)) LIMIT 1)[OFFSET(0)] AS ubicacion,
+      CAST(${ubicacion} AS STRING) AS ubicacion,
       COUNT(*) AS cantidad
     FROM ${TABLE}
     WHERE ${clauses.join(' AND ')}
-    GROUP BY ${fecha}, ${normalizarSql(ubicacion)}
+    GROUP BY ${fecha}, ${ubicacion}
     ORDER BY fecha_ingreso ASC, cantidad DESC
   `
 
@@ -156,111 +186,49 @@ export async function obtenerEstadisticas(filters = {}) {
 
 export async function obtenerRegistros(filters = {}, limit = 200) {
   const where = construirWhere(filters)
-  const safeLimit = Math.min(Math.max(Number(limit) || 200, 1), 1000)
+  const safeLimit = limitar(limit, 200, 1000)
 
   const query = `
     SELECT
-      CAST(${FIELDS.fecha_ingreso} AS STRING) AS fecha_ingreso,
-      CAST(${FIELDS.pedido_venta} AS STRING) AS pedido_venta,
-      CAST(${FIELDS.ubicacion} AS STRING) AS ubicacion,
-      CAST(${FIELDS.tratamiento} AS STRING) AS tratamiento,
-      CAST(${FIELDS.tipo} AS STRING) AS tipo,
-      CAST(${FIELDS.fecha_muestra} AS STRING) AS fecha_muestra,
-      CAST(${FIELDS.generador} AS STRING) AS generador,
-      CAST(${FIELDS.producto_cliente} AS STRING) AS producto_cliente,
-      CAST(${FIELDS.transportista} AS STRING) AS transportista
+      ${Object.entries(FIELDS).map(([alias, column]) => `CAST(${column} AS STRING) AS ${alias}`).join(',\n      ')}
     FROM ${TABLE}
     ${where.clauses.length ? `WHERE ${where.clauses.join(' AND ')}` : ''}
     ORDER BY ${FIELDS.fecha_ingreso} DESC
-    LIMIT ${safeLimit}
+    LIMIT @limit
   `
 
-  return await consultar(query, where.params)
+  return await consultar(query, { ...where.params, limit: safeLimit })
 }
 
 // --- ESCRITURA Y MODIFICACIÓN ---
 
 export async function crearRegistro(datos) {
+  const fields = Object.keys(FIELDS)
   const query = `
-    INSERT INTO ${TABLE} (
-      ${FIELDS.fecha_ingreso},
-      ${FIELDS.generador},
-      ${FIELDS.producto_cliente},
-      ${FIELDS.transportista},
-      ${FIELDS.tratamiento},
-      ${FIELDS.ubicacion},
-      ${FIELDS.pedido_venta},
-      ${FIELDS.tipo},
-      ${FIELDS.fecha_muestra}
-    ) VALUES (
-      @fecha_ingreso,
-      @generador,
-      @producto_cliente,
-      @transportista,
-      @tratamiento,
-      @ubicacion,
-      @pedido_venta,
-      @tipo,
-      @fecha_muestra
-    )
+    INSERT INTO ${TABLE} (${fields.map(field => FIELDS[field]).join(', ')})
+    VALUES (${fields.map(valorSql).join(', ')})
   `
-  const params = {
-    fecha_ingreso: datos.fecha_ingreso || null,
-    generador: datos.generador || '',
-    producto_cliente: datos.producto_cliente || '',
-    transportista: datos.transportista || '',
-    tratamiento: datos.tratamiento || '',
-    ubicacion: datos.ubicacion || '',
-    pedido_venta: datos.pedido_venta || '',
-    tipo: datos.tipo || '',
-    fecha_muestra: datos.fecha_muestra || null
-  }
-
-  await bigquery.query({ query, params })
-  cache.clear() // Limpiar caché tras mutación
+  await ejecutarEscritura(query, parametrosEscritura(datos, fields))
   return { message: 'Registro creado exitosamente' }
 }
 
 export async function actualizarRegistro(pedido_venta, datos) {
   if (!pedido_venta) throw new Error('Se requiere el "Pedido de Venta" para actualizar.')
-
+  const fields = Object.keys(FIELDS).filter(field => field !== 'pedido_venta' && Object.hasOwn(datos, field))
+  if (!fields.length) throw new Error('No hay campos válidos para actualizar.')
   const query = `
     UPDATE ${TABLE}
-    SET
-      ${FIELDS.generador} = @generador,
-      ${FIELDS.producto_cliente} = @producto_cliente,
-      ${FIELDS.transportista} = @transportista,
-      ${FIELDS.tratamiento} = @tratamiento,
-      ${FIELDS.ubicacion} = @ubicacion,
-      ${FIELDS.tipo} = @tipo
+    SET ${fields.map(field => `${FIELDS[field]} = ${valorSql(field)}`).join(', ')}
     WHERE ${FIELDS.pedido_venta} = @pedido_venta
   `
-  const params = {
-    pedido_venta,
-    generador: datos.generador || '',
-    producto_cliente: datos.producto_cliente || '',
-    transportista: datos.transportista || '',
-    tratamiento: datos.tratamiento || '',
-    ubicacion: datos.ubicacion || '',
-    tipo: datos.tipo || ''
-  }
-
-  await bigquery.query({ query, params })
-  cache.clear() // Limpiar caché tras mutación
+  await ejecutarEscritura(query, { ...parametrosEscritura(datos, fields), pedido_venta: String(pedido_venta) })
   return { message: 'Registro actualizado exitosamente' }
 }
 
 export async function eliminarRegistro(pedido_venta) {
   if (!pedido_venta) throw new Error('Se requiere el "Pedido de Venta" para eliminar.')
-
-  const query = `
-    DELETE FROM ${TABLE}
-    WHERE ${FIELDS.pedido_venta} = @pedido_venta
-  `
-  const params = { pedido_venta }
-
-  await bigquery.query({ query, params })
-  cache.clear() // Limpiar caché tras mutación
+  const query = `DELETE FROM ${TABLE} WHERE ${FIELDS.pedido_venta} = @pedido_venta`
+  await ejecutarEscritura(query, { pedido_venta: String(pedido_venta) })
   return { message: 'Registro eliminado exitosamente' }
 }
 
@@ -285,13 +253,17 @@ export default async function (req, res) {
     // Lectura del cuerpo para peticiones POST, PUT y DELETE
     let body = {}
     if (['POST', 'PUT', 'DELETE'].includes(req.method)) {
-      const buffers = []
-      for await (const chunk of req) {
-        buffers.push(chunk)
-      }
-      const dataString = Buffer.concat(buffers).toString()
-      if (dataString) {
-        body = JSON.parse(dataString)
+      if (req.body != null) {
+        body = typeof req.body === 'string' || Buffer.isBuffer(req.body) ? JSON.parse(req.body.toString()) : req.body
+      } else {
+        const buffers = []
+        for await (const chunk of req) {
+          buffers.push(chunk)
+        }
+        const dataString = Buffer.concat(buffers).toString()
+        if (dataString) {
+          body = JSON.parse(dataString)
+        }
       }
     }
 
